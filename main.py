@@ -454,6 +454,13 @@ def estimate_alternate_account_risk(
     return score, level, factors
 
 
+def format_risk_bar(percentage: Optional[int], segments: int = 10) -> str:
+    if percentage is None:
+        return "Unavailable"
+    filled = round(max(0, min(100, percentage)) / 100 * segments)
+    return f"[{'█' * filled}{'░' * (segments - filled)}] {percentage}%"
+
+
 def make_badge_timeline(
     username: str,
     badge_count: Optional[int],
@@ -858,8 +865,9 @@ async def background_check(interaction: discord.Interaction, identity: str):
         embed.add_field(
             name="`Assessed Alternative-Account Risk`",
             value=_report_lines(
+                f"Risk: {format_risk_bar(risk_percentage)}",
                 (
-                    f"Estimated alternate-account indicator: {risk_percentage}% ({risk_level})"
+                    f"Estimated level: {risk_level} ({risk_percentage}%)"
                     if risk_percentage is not None
                     else f"Estimated indicator: {risk_level}"
                 ),
