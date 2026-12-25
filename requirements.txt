@@ -1,3 +1,2 @@
-discord.py==2.4.0
-aiohttp>=3.9.0
-matplotlib
+discord.py>=2.4,<3
+aiohttp>=3.9,<4
