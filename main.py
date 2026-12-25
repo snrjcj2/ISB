@@ -2,6 +2,7 @@ import asyncio
 import io
 import os
 import secrets
+import shutil
 import sqlite3
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Dict, List, Optional
@@ -18,12 +19,21 @@ USE_GLOBAL_SYNC = True
 
 OWNER_ID = 1105773508606316597
 
-DB_PATH = os.path.join(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "."), "isb.db")
+DATA_DIR = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", ".")
+DB_PATH = os.path.join(DATA_DIR, "dt.db")
+LEGACY_DB_PATH = os.path.join(DATA_DIR, "isb.db")
 
 GUILD_ID = int(os.environ.get("GUILD_ID", "0") or "0")
 
 EMBED_COLOR = 0x2E8B57
 ACCENT_GREEN = 0x20C997
+PUBLIC_RESPONSE_COMMANDS = {
+    "add_admin",
+    "add_whitelist",
+    "remove_admin",
+    "remove_whitelist",
+    "background-check",
+}
 
 ICON_PROFILE = "👤"
 ICON_CONNECTIONS = "👥"
@@ -33,6 +43,9 @@ ICON_GAMEPASSES = "🎮"
 ICON_FAVORITES = "★"
 ICON_BADGES = "🏅"
 ICON_REPORT = "◆"
+
+if not os.path.exists(DB_PATH) and os.path.exists(LEGACY_DB_PATH):
+    shutil.copy2(LEGACY_DB_PATH, DB_PATH)
 
 db = sqlite3.connect(DB_PATH)
 with db:
@@ -58,7 +71,7 @@ def parse_user_id(value: str) -> Optional[int]:
     return None
 
 
-class ISBBot(commands.Bot):
+class DTBot(commands.Bot):
     def __init__(self) -> None:
         super().__init__(command_prefix="!", intents=intents)
         self.http_session: Optional[aiohttp.ClientSession] = None
@@ -89,11 +102,11 @@ class ISBBot(commands.Bot):
             await super().close()
 
 
-bot = ISBBot()
+bot = DTBot()
 
 
 def make_embed(title: str, description: Optional[str] = None, color: int = EMBED_COLOR) -> discord.Embed:
-    embed = discord.Embed(title=f"ISB  |  {title.upper()}", description=description, color=color)
+    embed = discord.Embed(title=f"DT  |  {title.upper()}", description=description, color=color)
     embed.set_footer(text=secrets.token_hex(3).upper())
     return embed
 
@@ -120,10 +133,11 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         print(f"Command error: {error}")
         embed = make_embed("Command Error", "The command could not be completed. Please try again later.")
 
+    is_public = bool(interaction.command and interaction.command.name in PUBLIC_RESPONSE_COMMANDS)
     if interaction.response.is_done():
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        await interaction.followup.send(embed=embed, ephemeral=not is_public)
     else:
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await interaction.response.send_message(embed=embed, ephemeral=not is_public)
 
 
 def _fmt_dt_utc(dt: Optional[datetime]) -> str:
@@ -143,28 +157,56 @@ def _iso_to_dt(value: Optional[str]) -> Optional[datetime]:
         return None
 
 
-async def _http_json(url: str, *, params: Optional[dict] = None) -> Dict[str, Any]:
+async def _request_json(
+    method: str,
+    url: str,
+    *,
+    params: Optional[dict] = None,
+    json_body: Optional[dict] = None,
+) -> Dict[str, Any]:
     assert bot.http_session is not None
     headers = {
-        "User-Agent": "ISB-IntelligenceBot/1.0",
+        "User-Agent": "DT-IntelligenceBot/1.0",
         "Accept": "application/json",
     }
     last_exc: Optional[Exception] = None
     for attempt in range(3):
         try:
-            async with bot.http_session.get(url, params=params, headers=headers) as resp:
+            async with bot.http_session.request(
+                method,
+                url,
+                params=params,
+                json=json_body,
+                headers=headers,
+            ) as resp:
                 if resp.status == 429:
-                    retry_after = float(resp.headers.get("Retry-After", "1") or "1")
+                    try:
+                        retry_after = float(resp.headers.get("Retry-After", "1") or "1")
+                    except ValueError:
+                        retry_after = 1.0
+                    last_exc = RuntimeError(f"HTTP 429 for {url}")
                     await asyncio.sleep(min(5.0, retry_after) + (0.2 * attempt))
+                    continue
+                if resp.status >= 500:
+                    text = await resp.text()
+                    last_exc = RuntimeError(f"HTTP {resp.status} for {url}: {text[:200]}")
+                    await asyncio.sleep(0.4 * (attempt + 1))
                     continue
                 if resp.status >= 400:
                     text = await resp.text()
                     raise RuntimeError(f"HTTP {resp.status} for {url}: {text[:200]}")
-                return await resp.json()
-        except Exception as e:
+                try:
+                    return await resp.json()
+                except (aiohttp.ContentTypeError, ValueError) as e:
+                    raise RuntimeError(f"Invalid JSON response from {url}: {e}") from e
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             last_exc = e
             await asyncio.sleep(0.4 * (attempt + 1))
-    raise RuntimeError(f"Request failed after retries: {last_exc}")
+    raise RuntimeError(f"{method} request failed after retries for {url}: {last_exc}")
+
+
+async def _http_json(url: str, *, params: Optional[dict] = None) -> Dict[str, Any]:
+    return await _request_json("GET", url, params=params)
 
 
 async def _paged(url: str, *, params: Optional[dict] = None, limit: int = 100) -> AsyncIterator[Dict[str, Any]]:
@@ -216,41 +258,54 @@ async def get_user_groups(user_id: int) -> List[Dict[str, Any]] | str:
             )
         return groups
     except Exception as e:
+        print(f"Roblox group lookup failed for user {user_id}: {e}")
         return f"Unable to retrieve groups: {e}"
 
 
 async def lookup_roblox_user(identity: str) -> Dict[str, Any]:
-    identity = identity.strip()
-    if identity.isdigit():
-        return await _http_json(f"https://users.roblox.com/v1/users/{int(identity)}")
+    identity = identity.strip().removeprefix("@")
+    if not identity:
+        raise LookupError("Enter a Roblox username or numeric user ID.")
 
-    assert bot.http_session is not None
-    async with bot.http_session.post(
-        "https://users.roblox.com/v3/usernames/users",
-        json={"usernames": [identity], "excludeBannedUsers": False},
-        headers={"User-Agent": "ISB-IntelligenceBot/1.0", "Accept": "application/json"},
-    ) as response:
-        if response.status >= 400:
-            text = await response.text()
-            raise RuntimeError(f"HTTP {response.status}: {text[:200]}")
-        data = await response.json()
-    users = data.get("data") or []
-    if not users:
-        raise LookupError(f"No Roblox account matched \"{identity}\".")
-    user_id = users[0]["id"]
-    return await _http_json(f"https://users.roblox.com/v1/users/{user_id}")
+    if identity.isdigit():
+        user_id = int(identity)
+    else:
+        data = await _request_json(
+            "POST",
+            "https://users.roblox.com/v1/usernames/users",
+            json_body={"usernames": [identity], "excludeBannedUsers": False},
+        )
+        users = data.get("data") or []
+        if not users:
+            raise LookupError(f"No Roblox account matched `{identity}`.")
+        user_id = int(users[0]["id"])
+
+    profile = await _http_json(f"https://users.roblox.com/v1/users/{user_id}")
+    if not profile.get("id"):
+        raise LookupError(f"Roblox did not return a profile for user ID `{user_id}`.")
+    return profile
 
 
 async def get_count(url: str) -> Optional[int]:
     try:
         data = await _http_json(url)
-        if isinstance(data.get("count"), int):
-            return data["count"]
-        if isinstance(data.get("data"), list):
+        for key in ("count", "total", "totalCount"):
+            if isinstance(data.get(key), int):
+                return data[key]
+        if isinstance(data.get("data"), list) and not data.get("nextPageCursor"):
             return len(data["data"])
-    except Exception:
+    except (RuntimeError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+        print(f"Optional Roblox count unavailable ({url}): {e}")
         return None
     return None
+
+
+async def get_optional_json(url: str, *, params: Optional[dict] = None) -> Optional[Dict[str, Any]]:
+    try:
+        return await _http_json(url, params=params)
+    except (RuntimeError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+        print(f"Optional Roblox data unavailable ({url}): {e}")
+        return None
 
 
 async def get_group_count(user_id: int) -> Optional[int]:
@@ -266,14 +321,35 @@ async def get_group_count(user_id: int) -> Optional[int]:
 async def get_badges(user_id: int) -> tuple[Optional[int], List[Dict[str, Any]]]:
     count = await get_count(f"https://badges.roblox.com/v1/users/{user_id}/badges/count")
     awarded: List[Dict[str, Any]] = []
-    try:
-        data = await _http_json(
-            f"https://badges.roblox.com/v1/users/{user_id}/badges/awarded-dates",
-            params={"limit": 100, "sortOrder": "Asc"},
+    cursor: Optional[str] = None
+    pages = 0
+    while pages < 10:
+        params: Dict[str, Any] = {"limit": 100, "sortOrder": "Asc"}
+        if cursor:
+            params["cursor"] = cursor
+        data = await get_optional_json(
+            f"https://badges.roblox.com/v1/users/{user_id}/badges",
+            params=params,
         )
-        awarded = data.get("data") or []
-    except Exception:
-        pass
+        if data is None:
+            break
+        page = data.get("data") or []
+        badge_ids = [str(item["id"]) for item in page if item.get("id") is not None]
+        if badge_ids:
+            awarded_data = await get_optional_json(
+                f"https://badges.roblox.com/v1/users/{user_id}/badges/awarded-dates",
+                params={"badgeIds": ",".join(badge_ids)},
+            )
+            if awarded_data and isinstance(awarded_data.get("data"), list):
+                awarded.extend(awarded_data["data"])
+            else:
+                awarded.extend(page)
+        cursor = data.get("nextPageCursor")
+        pages += 1
+        if not cursor:
+            if count is None:
+                count = len(awarded)
+            break
     return count, awarded
 
 
@@ -291,7 +367,7 @@ def _age_text(created: Optional[str]) -> str:
     return f"{age.days} day{'s' if age.days != 1 else ''}"
 
 
-def _suspicion_assessment(profile: Dict[str, Any], stats: Dict[str, Optional[int]]) -> tuple[str, str]:
+def _suspicion_assessment(profile: Dict[str, Any]) -> tuple[str, str]:
     created = _iso_to_dt(profile.get("created"))
     age_days = (datetime.now(timezone.utc) - created).days if created else 365
     description = (profile.get("description") or "").strip()
@@ -310,10 +386,6 @@ def _suspicion_assessment(profile: Dict[str, Any], stats: Dict[str, Optional[int
     if profile.get("isBanned"):
         score += 55
         reasons.append("account is currently banned")
-    if not stats.get("friends"):
-        score += 5
-        reasons.append("no public friend activity recorded")
-
     score = min(score, 100)
     if score >= 55:
         level = "Elevated"
@@ -341,34 +413,49 @@ def make_badge_timeline(
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     ]
-    regular = ImageFont.truetype(font_path_candidates[0], 16)
-    bold = ImageFont.truetype(font_path_candidates[1], 19)
-    small = ImageFont.truetype(font_path_candidates[0], 12)
+    try:
+        regular = ImageFont.truetype(font_path_candidates[0], 16)
+        bold = ImageFont.truetype(font_path_candidates[1], 19)
+        small = ImageFont.truetype(font_path_candidates[0], 12)
+    except OSError:
+        regular = ImageFont.load_default()
+        bold = ImageFont.load_default()
+        small = ImageFont.load_default()
 
     draw.text((24, 18), f"{username} · Badge Timeline", fill=(220, 228, 239), font=bold)
     total = badge_count if badge_count is not None else len(awarded)
     draw.text((24, 43), f"{total} total badges", fill=(150, 163, 184), font=regular)
 
     left, right, top, bottom = 64, 690, 84, 250
+    award_dates = [
+        awarded_dt
+        for item in awarded
+        if (awarded_dt := _iso_to_dt(item.get("awardedDate"))) is not None
+    ]
+    if not award_dates:
+        draw.text((left, 160), "Badge award dates unavailable", fill=(150, 163, 184), font=regular)
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        buffer.seek(0)
+        return buffer
+
     for i in range(5):
         y = top + i * (bottom - top) // 4
         draw.line((left, y, right, y), fill=(45, 55, 72), width=1)
 
-    start_dt = _iso_to_dt(created)
     end_dt = datetime.now(timezone.utc)
+    start_dt = _iso_to_dt(created)
     if not start_dt:
-        start_dt = end_dt.replace(year=max(end_dt.year - 1, 2006))
+        start_dt = min(award_dates) if award_dates else datetime(end_dt.year - 1, 1, 1, tzinfo=timezone.utc)
 
     years = list(range(start_dt.year, end_dt.year + 1))
     if not years:
         years = [end_dt.year]
 
     annual_count = {year: 0 for year in years}
-    for item in awarded:
-        awarded_dt = _iso_to_dt(item.get("awardedDate"))
-        if awarded_dt:
-            if awarded_dt.year in annual_count:
-                annual_count[awarded_dt.year] += 1
+    for awarded_dt in award_dates:
+        if awarded_dt.year in annual_count:
+            annual_count[awarded_dt.year] += 1
 
     cumulative = 0
     points: List[tuple[int, int]] = []
@@ -387,8 +474,6 @@ def make_badge_timeline(
     if len(points) == 1:
         points = [(left, bottom), (right, bottom)]
         year_values = [(years[0], left), (end_dt.year, right)]
-    elif not any(cumulative for cumulative in annual_count.values()) and total:
-        points = [(left, bottom - 20), (right, bottom - 20)]
 
     if len(points) > 1:
         draw.line(points, fill=(32, 201, 151), width=4)
@@ -440,13 +525,13 @@ async def add_admin(interaction: discord.Interaction, user_id: str):
     if target is None:
         await interaction.response.send_message(
             embed=make_embed("Invalid User ID", "Enter a valid Discord user ID or mention."),
-            ephemeral=True,
+            ephemeral=False,
         )
         return
     if user_is_admin(target):
         await interaction.response.send_message(
             embed=make_embed("No Change", f"<@{target}> (`{target}`) is already an administrator."),
-            ephemeral=True,
+            ephemeral=False,
         )
         return
     with db:
@@ -454,7 +539,7 @@ async def add_admin(interaction: discord.Interaction, user_id: str):
         db.execute("DELETE FROM whitelist WHERE user_id = ?", (target,))
     await interaction.response.send_message(
         embed=make_embed("Administrator Added", f"<@{target}> (`{target}`) now has administrator access."),
-        ephemeral=True,
+        ephemeral=False,
     )
 
 
@@ -467,20 +552,20 @@ async def add_whitelist(interaction: discord.Interaction, user_id: str):
     if target is None:
         await interaction.response.send_message(
             embed=make_embed("Invalid User ID", "Enter a valid Discord user ID or mention."),
-            ephemeral=True,
+            ephemeral=False,
         )
         return
     if user_is_whitelisted(target):
         await interaction.response.send_message(
             embed=make_embed("No Change", f"<@{target}> (`{target}`) already has access."),
-            ephemeral=True,
+            ephemeral=False,
         )
         return
     with db:
         db.execute("INSERT INTO whitelist VALUES (?)", (target,))
     await interaction.response.send_message(
         embed=make_embed("Whitelist Updated", f"<@{target}> (`{target}`) now has standard access."),
-        ephemeral=True,
+        ephemeral=False,
     )
 
 
@@ -493,26 +578,26 @@ async def remove_admin(interaction: discord.Interaction, user_id: str):
     if target is None:
         await interaction.response.send_message(
             embed=make_embed("Invalid User ID", "Enter a valid Discord user ID or mention."),
-            ephemeral=True,
+            ephemeral=False,
         )
         return
     if target == OWNER_ID:
         await interaction.response.send_message(
             embed=make_embed("Action Not Allowed", "The bot owner cannot be removed from the administrator list."),
-            ephemeral=True,
+            ephemeral=False,
         )
         return
     if not user_is_admin(target):
         await interaction.response.send_message(
             embed=make_embed("No Change", f"<@{target}> (`{target}`) is not an administrator."),
-            ephemeral=True,
+            ephemeral=False,
         )
         return
     with db:
         db.execute("DELETE FROM admins WHERE user_id = ?", (target,))
     await interaction.response.send_message(
         embed=make_embed("Administrator Removed", f"Administrator access was removed from <@{target}> (`{target}`)."),
-        ephemeral=True,
+        ephemeral=False,
     )
 
 
@@ -525,20 +610,20 @@ async def remove_whitelist(interaction: discord.Interaction, user_id: str):
     if target is None:
         await interaction.response.send_message(
             embed=make_embed("Invalid User ID", "Enter a valid Discord user ID or mention."),
-            ephemeral=True,
+            ephemeral=False,
         )
         return
     if db.execute("SELECT 1 FROM whitelist WHERE user_id = ?", (target,)).fetchone() is None:
         await interaction.response.send_message(
             embed=make_embed("No Change", f"<@{target}> (`{target}`) is not on the standard whitelist."),
-            ephemeral=True,
+            ephemeral=False,
         )
         return
     with db:
         db.execute("DELETE FROM whitelist WHERE user_id = ?", (target,))
     await interaction.response.send_message(
         embed=make_embed("Whitelist Updated", f"Standard access was removed from <@{target}> (`{target}`)."),
-        ephemeral=True,
+        ephemeral=False,
     )
 
 
@@ -573,7 +658,7 @@ async def send_user_list(interaction: discord.Interaction, title: str, user_ids:
 
 @bot.tree.command(name="list_admin", description="View the administrator list.")
 @app_commands.guild_only()
-@is_admin()
+@is_whitelisted()
 async def list_admin(interaction: discord.Interaction):
     user_ids = [
         row[0]
@@ -584,7 +669,7 @@ async def list_admin(interaction: discord.Interaction):
 
 @bot.tree.command(name="list_whitelist", description="View the standard whitelist.")
 @app_commands.guild_only()
-@is_admin()
+@is_whitelisted()
 async def list_whitelist(interaction: discord.Interaction):
     user_ids = [
         row[0]
@@ -598,7 +683,7 @@ async def list_whitelist(interaction: discord.Interaction):
 @app_commands.guild_only()
 @is_whitelisted()
 async def background_check(interaction: discord.Interaction, identity: str):
-    await interaction.response.defer(ephemeral=True)
+    await interaction.response.defer(ephemeral=False)
     try:
         profile = await lookup_roblox_user(identity)
         user_id = int(profile["id"])
@@ -606,17 +691,16 @@ async def background_check(interaction: discord.Interaction, identity: str):
         display_name = profile.get("displayName") or username
         created = profile.get("created")
 
-        friends, followers, following, groups, gamepasses, favorites, inventory, badge_count, avatar = (
+        friends, followers, following, groups, favorites, inventory, badge_data, avatar = (
             await asyncio.gather(
                 get_count(f"https://friends.roblox.com/v1/users/{user_id}/friends/count"),
                 get_count(f"https://friends.roblox.com/v1/users/{user_id}/followers/count"),
                 get_count(f"https://friends.roblox.com/v1/users/{user_id}/followings/count"),
                 get_group_count(user_id),
-                get_count(f"https://apis.roblox.com/asset-presentation-service/v1/users/{user_id}/game-passes"),
-                get_count(f"https://favorites.roblox.com/v1/users/{user_id}/favorites/games"),
-                get_count(f"https://inventory.roblox.com/v1/users/{user_id}/assets/collectibles"),
+                get_count(f"https://favorites.roblox.com/v1/users/{user_id}/favorites/games?limit=100"),
+                get_count(f"https://inventory.roblox.com/v1/users/{user_id}/assets/collectibles?limit=100"),
                 get_badges(user_id),
-                _http_json(
+                get_optional_json(
                     "https://thumbnails.roblox.com/v1/users/avatar-headshot",
                     params={
                         "userIds": user_id,
@@ -627,22 +711,8 @@ async def background_check(interaction: discord.Interaction, identity: str):
                 ),
             )
         )
-
-        # Split the combined badge result safely.
-        if isinstance(badge_count, tuple):
-            badge_count, awarded = badge_count
-
-        stats = {
-            "friends": friends,
-            "followers": followers,
-            "following": following,
-            "groups": groups,
-            "gamepasses": gamepasses,
-            "favorites": favorites,
-            "inventory": inventory,
-            "badges": badge_count,
-        }
-        suspicion, suspicion_reason = _suspicion_assessment(profile, stats)
+        badge_count, awarded = badge_data
+        suspicion, suspicion_reason = _suspicion_assessment(profile)
 
         created_dt = _iso_to_dt(created)
         joined_text = _fmt_dt_utc(created_dt).replace(" UTC", "") if created_dt else "Not available"
@@ -659,23 +729,22 @@ async def background_check(interaction: discord.Interaction, identity: str):
         )
 
         embed = make_embed(
-            f"{username}",
+            username,
             (
                 f"{ICON_REPORT}  **BACKGROUND CHECK**\n"
                 f"Display name: **{display_name}** · Profile status: **{status}**\n"
-                f"Account assessment: **{account_assessment}** · Updated just now"
+                f"Screening signal: **{account_assessment}** · Public profile data"
             ),
             ACCENT_GREEN,
         )
-        embed.set_thumbnail(
-            url=(avatar.get("data") or [{}])[0].get("imageUrl")
-            if isinstance(avatar, dict) and avatar.get("data")
-            else f"https://www.roblox.com/users/{user_id}/profile"
-        )
+        if avatar and avatar.get("data"):
+            avatar_url = (avatar.get("data") or [{}])[0].get("imageUrl")
+            if avatar_url:
+                embed.set_thumbnail(url=avatar_url)
 
         embed.add_field(
             name=f"{ICON_REPORT} External Records",
-            value="No external record scan was requested.",
+            value="External record searches are not enabled.",
             inline=False,
         )
         embed.add_field(
@@ -708,7 +777,7 @@ async def background_check(interaction: discord.Interaction, identity: str):
         )
         embed.add_field(
             name=f"{ICON_GAMEPASSES} Gamepasses",
-            value=f"**Public gamepasses:** {gamepasses if gamepasses is not None else 'Unavailable'}",
+            value="Gamepass totals are not available from Roblox's public user APIs.",
             inline=False,
         )
         embed.add_field(
@@ -722,8 +791,12 @@ async def background_check(interaction: discord.Interaction, identity: str):
             inline=False,
         )
         embed.add_field(
-            name="AI Suspicion",
-            value=f"**{suspicion}** · {suspicion_reason}",
+            name="Profile Signals",
+            value=(
+                f"Rule-based screening indicator: **{suspicion}**\n"
+                f"{suspicion_reason.capitalize()}.\n"
+                "This is an automated heuristic, not evidence of misconduct."
+            ),
             inline=False,
         )
 
@@ -733,21 +806,21 @@ async def background_check(interaction: discord.Interaction, identity: str):
         await interaction.followup.send(
             embed=embed,
             file=discord.File(chart, filename="badge-timeline.png"),
-            ephemeral=True,
+            ephemeral=False,
         )
     except LookupError as e:
         await interaction.followup.send(
             embed=make_embed("Lookup Failed", str(e)),
-            ephemeral=True,
+            ephemeral=False,
         )
     except Exception as e:
         print(f"Background check failed: {e}")
         await interaction.followup.send(
             embed=make_embed(
                 "Background Check Failed",
-                "The Roblox profile could not be retrieved. The account may be unavailable or the service may be rate-limited.",
+                f"Roblox could not complete this profile lookup: {str(e)[:250]}",
             ),
-            ephemeral=True,
+            ephemeral=False,
         )
 
 
