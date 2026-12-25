@@ -13,14 +13,7 @@ intents.members = True
 
 USE_GLOBAL_SYNC = True
 
-AUTHORIZED_USER_ID = 1459581008025227518
-
-WHITELIST_USER_IDS = {AUTHORIZED_USER_ID} | {
-    int(x) for x in os.environ.get("WHITELIST_USER_IDS", "").split(",") if x.strip()
-}
-WHITELIST_ROLE_IDS = {
-    int(x) for x in os.environ.get("WHITELIST_ROLE_IDS", "").split(",") if x.strip()
-}
+WHITELIST_USER_IDS = {1105773508606316597}
 
 GUILD_ID = int(os.environ.get("GUILD_ID", "0") or "0")
 
@@ -69,10 +62,7 @@ def make_embed(title: str, description: Optional[str] = None, color: int = 0x808
 
 def is_whitelisted():
     async def predicate(interaction: discord.Interaction) -> bool:
-        if interaction.user.id in WHITELIST_USER_IDS:
-            return True
-        roles = getattr(interaction.user, "roles", [])
-        return any(role.id in WHITELIST_ROLE_IDS for role in roles)
+        return interaction.user.id in WHITELIST_USER_IDS
 
     return app_commands.check(predicate)
 
