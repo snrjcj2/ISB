@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sqlite3
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Dict, List, Optional
 
@@ -13,11 +14,39 @@ intents.members = True
 
 USE_GLOBAL_SYNC = True
 
-WHITELIST_USER_IDS = {1105773508606316597}
+OWNER_ID = 1105773508606316597
+
+DB_PATH = os.path.join(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "."), "isb.db")
+
+PUBLIC_COMMANDS = {"add_admin", "add_whitelist"}
 
 GUILD_ID = int(os.environ.get("GUILD_ID", "0") or "0")
 
 FOOTER_TEXT = "Information extracted from ISB database."
+
+
+db = sqlite3.connect(DB_PATH)
+with db:
+    db.execute("CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY)")
+    db.execute("CREATE TABLE IF NOT EXISTS whitelist (user_id INTEGER PRIMARY KEY)")
+    db.execute("INSERT OR IGNORE INTO admins VALUES (?)", (OWNER_ID,))
+
+
+def user_is_admin(user_id: int) -> bool:
+    return db.execute("SELECT 1 FROM admins WHERE user_id = ?", (user_id,)).fetchone() is not None
+
+
+def user_is_whitelisted(user_id: int) -> bool:
+    if user_is_admin(user_id):
+        return True
+    return db.execute("SELECT 1 FROM whitelist WHERE user_id = ?", (user_id,)).fetchone() is not None
+
+
+def parse_user_id(value: str) -> Optional[int]:
+    value = value.strip().removeprefix("<@").removeprefix("!").removesuffix(">")
+    if value.isascii() and value.isdigit() and 17 <= len(value) <= 19:
+        return int(value)
+    return None
 
 
 class ISBBot(commands.Bot):
@@ -60,9 +89,16 @@ def make_embed(title: str, description: Optional[str] = None, color: int = 0x808
     return embed
 
 
+def is_admin():
+    async def predicate(interaction: discord.Interaction) -> bool:
+        return user_is_admin(interaction.user.id)
+
+    return app_commands.check(predicate)
+
+
 def is_whitelisted():
     async def predicate(interaction: discord.Interaction) -> bool:
-        return interaction.user.id in WHITELIST_USER_IDS
+        return user_is_whitelisted(interaction.user.id)
 
     return app_commands.check(predicate)
 
@@ -75,10 +111,11 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         print(f"Command error: {error}")
         embed = make_embed("Error", "Something went wrong.", 0xFF0000)
 
+    ephemeral = not (interaction.command and interaction.command.name in PUBLIC_COMMANDS)
     if interaction.response.is_done():
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        await interaction.followup.send(embed=embed, ephemeral=ephemeral)
     else:
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await interaction.response.send_message(embed=embed, ephemeral=ephemeral)
 
 
 def _fmt_dt_utc(dt: Optional[datetime]) -> str:
@@ -175,7 +212,7 @@ async def get_user_groups(user_id: int) -> List[Dict[str, Any]] | str:
 
 
 @bot.tree.command(name="calibrate_uplink", description="Calibrate uplink (admin only).")
-@is_whitelisted()
+@is_admin()
 async def calibrate_uplink(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
     try:
@@ -194,6 +231,41 @@ async def calibrate_uplink(interaction: discord.Interaction):
     except Exception as e:
         await interaction.followup.send(embed=make_embed("Sync Failed", f"Failed to sync commands: {e}", 0xFF0000), ephemeral=True)
         print(f"Manual sync error: {e}")
+
+
+@bot.tree.command(name="add_admin", description="Add a user to the admin list (admin only).")
+@app_commands.describe(user_id="Discord User ID")
+@app_commands.guild_only()
+@is_admin()
+async def add_admin(interaction: discord.Interaction, user_id: str):
+    target = parse_user_id(user_id)
+    if target is None:
+        await interaction.response.send_message(embed=make_embed("Invalid ID", "Enter a valid Discord user ID.", 0xFF0000))
+        return
+    if user_is_admin(target):
+        await interaction.response.send_message(embed=make_embed("No Change", f"<@{target}> is already an admin."))
+        return
+    with db:
+        db.execute("INSERT INTO admins VALUES (?)", (target,))
+        db.execute("DELETE FROM whitelist WHERE user_id = ?", (target,))
+    await interaction.response.send_message(embed=make_embed("Admin Added", f"<@{target}> (`{target}`) is now an admin.", 0x00FF00))
+
+
+@bot.tree.command(name="add_whitelist", description="Add a user to the standard whitelist (admin only).")
+@app_commands.describe(user_id="Discord User ID")
+@app_commands.guild_only()
+@is_admin()
+async def add_whitelist(interaction: discord.Interaction, user_id: str):
+    target = parse_user_id(user_id)
+    if target is None:
+        await interaction.response.send_message(embed=make_embed("Invalid ID", "Enter a valid Discord user ID.", 0xFF0000))
+        return
+    if user_is_whitelisted(target):
+        await interaction.response.send_message(embed=make_embed("No Change", f"<@{target}> already has access."))
+        return
+    with db:
+        db.execute("INSERT INTO whitelist VALUES (?)", (target,))
+    await interaction.response.send_message(embed=make_embed("User Whitelisted", f"<@{target}> (`{target}`) now has standard access.", 0x00FF00))
 
 
 token = os.environ.get("TOKEN")
