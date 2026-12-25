@@ -305,6 +305,32 @@ async def get_count(url: str) -> Optional[int]:
     return None
 
 
+async def get_paginated_count(
+    url: str,
+    *,
+    params: Optional[Dict[str, Any]] = None,
+    max_pages: int = 50,
+) -> Optional[int]:
+    page_params = dict(params or {})
+    page_params.setdefault("limit", 100)
+    cursor: Optional[str] = None
+    total = 0
+
+    for _ in range(max_pages):
+        if cursor:
+            page_params["cursor"] = cursor
+        data = await get_optional_json(url, params=page_params)
+        if data is None:
+            return None
+        total += len(data.get("data") or [])
+        cursor = data.get("nextPageCursor")
+        if not cursor:
+            return total
+
+    print(f"Roblox listing reached the {max_pages}-page limit ({url}).")
+    return None
+
+
 async def get_optional_json(url: str, *, params: Optional[dict] = None) -> Optional[Dict[str, Any]]:
     try:
         return await _http_json(url, params=params)
@@ -372,34 +398,60 @@ def _age_text(created: Optional[str]) -> str:
     return f"{age.days} day{'s' if age.days != 1 else ''}"
 
 
-def _suspicion_assessment(profile: Dict[str, Any]) -> tuple[str, str]:
+def estimate_alternate_account_risk(
+    profile: Dict[str, Any],
+    friends: Optional[int],
+    groups: Optional[int],
+) -> tuple[Optional[int], str, List[str]]:
     created = _iso_to_dt(profile.get("created"))
-    age_days = (datetime.now(timezone.utc) - created).days if created else 365
-    description = (profile.get("description") or "").strip()
+    if created is None or friends is None or groups is None:
+        return None, "Unavailable", ["Account age, friend count, and group count are all required."]
 
+    age_days = max(0, (datetime.now(timezone.utc) - created).days)
     score = 0
-    reasons: List[str] = []
+    factors: List[str] = []
     if age_days < 30:
-        score += 35
-        reasons.append("account is less than 30 days old")
+        score += 40
+        factors.append("account age under 30 days (+40)")
     elif age_days < 180:
-        score += 15
-        reasons.append("account is relatively new")
-    if not description:
+        score += 25
+        factors.append("account age under 180 days (+25)")
+    elif age_days < 365:
         score += 10
-        reasons.append("profile description is empty")
-    if profile.get("isBanned"):
-        score += 55
-        reasons.append("account is currently banned")
+        factors.append("account age under one year (+10)")
+
+    if friends < 5:
+        score += 25
+        factors.append("fewer than 5 friends (+25)")
+    elif friends < 20:
+        score += 15
+        factors.append("fewer than 20 friends (+15)")
+    elif friends < 50:
+        score += 5
+        factors.append("fewer than 50 friends (+5)")
+
+    if groups < 1:
+        score += 20
+        factors.append("no public group memberships (+20)")
+    elif groups < 3:
+        score += 12
+        factors.append("fewer than 3 public group memberships (+12)")
+    elif groups < 8:
+        score += 5
+        factors.append("fewer than 8 public group memberships (+5)")
+
     score = min(score, 100)
-    if score >= 55:
+    if score >= 70:
+        level = "High"
+    elif score >= 45:
         level = "Elevated"
     elif score >= 20:
         level = "Moderate"
     else:
         level = "Low"
-    reason_text = "; ".join(reasons) if reasons else "no strong pattern signals detected"
-    return f"{level} ({score}%)", reason_text
+    if not factors:
+        factors.append("no age, friend-count, or group-count indicators triggered")
+    return score, level, factors
 
 
 def make_badge_timeline(
@@ -702,8 +754,12 @@ async def background_check(interaction: discord.Interaction, identity: str):
                 get_count(f"https://friends.roblox.com/v1/users/{user_id}/followers/count"),
                 get_count(f"https://friends.roblox.com/v1/users/{user_id}/followings/count"),
                 get_group_count(user_id),
-                get_count(f"https://favorites.roblox.com/v1/users/{user_id}/favorites/games?limit=100"),
-                get_count(f"https://inventory.roblox.com/v1/users/{user_id}/assets/collectibles?limit=100"),
+                get_paginated_count(
+                    f"https://favorites.roblox.com/v1/users/{user_id}/favorites/games"
+                ),
+                get_paginated_count(
+                    f"https://inventory.roblox.com/v1/users/{user_id}/assets/collectibles"
+                ),
                 get_badges(user_id),
                 get_optional_json(
                     "https://thumbnails.roblox.com/v1/users/avatar-headshot",
@@ -717,7 +773,11 @@ async def background_check(interaction: discord.Interaction, identity: str):
             )
         )
         badge_count, awarded = badge_data
-        suspicion, suspicion_reason = _suspicion_assessment(profile)
+        risk_percentage, risk_level, risk_factors = estimate_alternate_account_risk(
+            profile,
+            friends,
+            groups,
+        )
 
         created_dt = _iso_to_dt(created)
         joined_text = _fmt_dt_utc(created_dt).replace(" UTC", "") if created_dt else "Not available"
@@ -729,19 +789,9 @@ async def background_check(interaction: discord.Interaction, identity: str):
             description = description[:157] + "..."
 
         status = "Banned" if profile.get("isBanned") else "Active"
-        account_assessment = "Elevated" if suspicion.startswith("Elevated") else (
-            "Moderate" if suspicion.startswith("Moderate") else "Standard"
-        )
-
         embed = make_embed(
             "Background Check",
-            _report_lines(
-                f"{ICON_PROFILE} {username}",
-                f"Display name: {display_name}",
-                f"Profile status: {status}",
-                f"Screening signal: {account_assessment}",
-                "Source: public Roblox profile data",
-            ),
+            f"`{ICON_PROFILE} {username}`",
             ACCENT_GREEN,
         )
         if avatar and avatar.get("data"):
@@ -751,7 +801,9 @@ async def background_check(interaction: discord.Interaction, identity: str):
 
         embed.add_field(
             name=f"{ICON_REPORT} `External Records`",
-            value=_report_lines("External record searches are not enabled."),
+            value=_report_lines(
+                "External record searches are not enabled.",
+            ),
             inline=False,
         )
         embed.add_field(
@@ -759,7 +811,10 @@ async def background_check(interaction: discord.Interaction, identity: str):
             value=_report_lines(
                 f"Joined: {joined_text} ({age} ago)",
                 f"User ID: {user_id}",
+                f"Display name: {display_name}",
+                f"Profile status: {status}",
                 f"Description: {description or 'None provided'}",
+                "Source: public Roblox profile data",
             ),
             inline=False,
         )
@@ -794,15 +849,22 @@ async def background_check(interaction: discord.Interaction, identity: str):
         )
         embed.add_field(
             name=f"{ICON_BADGES} `Badges`",
-            value=_report_lines(f"Recorded badges: {badge_count if badge_count is not None else 'Unavailable'}"),
+            value=_report_lines(
+                f"Recorded badges: {badge_count if badge_count is not None else 'Unavailable'}",
+                f"Badge award dates retrieved: {len(awarded)}",
+            ),
             inline=False,
         )
         embed.add_field(
-            name="`Profile Signals`",
+            name="`Assessed Alternative-Account Risk`",
             value=_report_lines(
-                f"Rule-based screening indicator: {suspicion}",
-                f"{suspicion_reason.capitalize()}.",
-                "This is an automated heuristic, not evidence of misconduct.",
+                (
+                    f"Estimated alternate-account indicator: {risk_percentage}% ({risk_level})"
+                    if risk_percentage is not None
+                    else f"Estimated indicator: {risk_level}"
+                ),
+                *risk_factors,
+                "Unvalidated estimate based on public counts; it does not confirm account ownership.",
             ),
             inline=False,
         )
