@@ -174,6 +174,28 @@ async def get_user_groups(user_id: int) -> List[Dict[str, Any]] | str:
         return f"Unable to retrieve groups: {e}"
 
 
+@bot.tree.command(name="calibrate_uplink", description="Calibrate uplink (admin only).")
+@is_whitelisted()
+async def calibrate_uplink(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        if USE_GLOBAL_SYNC:
+            synced = await bot.tree.sync()
+            message = f"Successfully synced {len(synced)} command(s) globally."
+        else:
+            if not GUILD_ID:
+                raise RuntimeError("GUILD_ID env var is not set.")
+            guild = discord.Object(id=GUILD_ID)
+            bot.tree.copy_global_to(guild=guild)
+            synced = await bot.tree.sync(guild=guild)
+            message = f"Successfully synced {len(synced)} command(s) to the guild."
+        await interaction.followup.send(embed=make_embed("Uplink Calibrated", message, 0x00FF00), ephemeral=True)
+        print(f"Manual sync: {len(synced)} commands synced.")
+    except Exception as e:
+        await interaction.followup.send(embed=make_embed("Sync Failed", f"Failed to sync commands: {e}", 0xFF0000), ephemeral=True)
+        print(f"Manual sync error: {e}")
+
+
 token = os.environ.get("TOKEN")
 if not token:
     raise RuntimeError("TOKEN env var is not set.")
