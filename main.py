@@ -111,6 +111,11 @@ def make_embed(title: str, description: Optional[str] = None, color: int = EMBED
     return embed
 
 
+def _report_lines(*lines: str) -> str:
+    formatted = [f"`{line.replace('`', 'ˋ').replace(chr(10), ' ')}`" for line in lines]
+    return "\n> ─────────────────────\n".join(formatted)
+
+
 def is_admin():
     async def predicate(interaction: discord.Interaction) -> bool:
         return user_is_admin(interaction.user.id)
@@ -427,12 +432,8 @@ def make_badge_timeline(
     draw.text((24, 43), f"{total} total badges", fill=(150, 163, 184), font=regular)
 
     left, right, top, bottom = 64, 690, 84, 250
-    award_dates = [
-        awarded_dt
-        for item in awarded
-        if (awarded_dt := _iso_to_dt(item.get("awardedDate"))) is not None
-    ]
-    if not award_dates:
+    has_award_dates = any(_iso_to_dt(item.get("awardedDate")) for item in awarded)
+    if not has_award_dates:
         draw.text((left, 160), "Badge award dates unavailable", fill=(150, 163, 184), font=regular)
         buffer = io.BytesIO()
         image.save(buffer, format="PNG")
@@ -444,6 +445,11 @@ def make_badge_timeline(
         draw.line((left, y, right, y), fill=(45, 55, 72), width=1)
 
     end_dt = datetime.now(timezone.utc)
+    award_dates = [
+        awarded_dt
+        for item in awarded
+        if (awarded_dt := _iso_to_dt(item.get("awardedDate"))) is not None
+    ]
     start_dt = _iso_to_dt(created)
     if not start_dt:
         start_dt = min(award_dates) if award_dates else datetime(end_dt.year - 1, 1, 1, tzinfo=timezone.utc)
@@ -474,7 +480,6 @@ def make_badge_timeline(
     if len(points) == 1:
         points = [(left, bottom), (right, bottom)]
         year_values = [(years[0], left), (end_dt.year, right)]
-
     if len(points) > 1:
         draw.line(points, fill=(32, 201, 151), width=4)
         for x, y in points:
@@ -729,11 +734,13 @@ async def background_check(interaction: discord.Interaction, identity: str):
         )
 
         embed = make_embed(
-            username,
-            (
-                f"{ICON_REPORT}  **BACKGROUND CHECK**\n"
-                f"Display name: **{display_name}** · Profile status: **{status}**\n"
-                f"Screening signal: **{account_assessment}** · Public profile data"
+            "Background Check",
+            _report_lines(
+                f"{ICON_PROFILE} {username}",
+                f"Display name: {display_name}",
+                f"Profile status: {status}",
+                f"Screening signal: {account_assessment}",
+                "Source: public Roblox profile data",
             ),
             ACCENT_GREEN,
         )
@@ -743,59 +750,59 @@ async def background_check(interaction: discord.Interaction, identity: str):
                 embed.set_thumbnail(url=avatar_url)
 
         embed.add_field(
-            name=f"{ICON_REPORT} External Records",
-            value="External record searches are not enabled.",
+            name=f"{ICON_REPORT} `External Records`",
+            value=_report_lines("External record searches are not enabled."),
             inline=False,
         )
         embed.add_field(
-            name=f"{ICON_PROFILE} Profile Information",
-            value=(
-                f"**Joined:** {joined_text} ({age} ago)\n"
-                f"**User ID:** `{user_id}`\n"
-                f"**Description:** {description or 'None provided'}"
+            name=f"{ICON_PROFILE} `Profile Information`",
+            value=_report_lines(
+                f"Joined: {joined_text} ({age} ago)",
+                f"User ID: {user_id}",
+                f"Description: {description or 'None provided'}",
             ),
             inline=False,
         )
         embed.add_field(
-            name=f"{ICON_CONNECTIONS} Connections",
-            value=(
-                f"**Friends:** {friends if friends is not None else 'Unavailable'} · "
-                f"**Followers:** {followers if followers is not None else 'Unavailable'} · "
-                f"**Following:** {following if following is not None else 'Unavailable'}"
+            name=f"{ICON_CONNECTIONS} `Connections`",
+            value=_report_lines(
+                f"Friends: {friends if friends is not None else 'Unavailable'}",
+                f"Followers: {followers if followers is not None else 'Unavailable'}",
+                f"Following: {following if following is not None else 'Unavailable'}",
             ),
             inline=False,
         )
         embed.add_field(
-            name=f"{ICON_GROUPS} Groups",
-            value=f"**Memberships:** {groups if groups is not None else 'Unavailable'}",
+            name=f"{ICON_GROUPS} `Groups`",
+            value=_report_lines(f"Memberships: {groups if groups is not None else 'Unavailable'}"),
             inline=False,
         )
         embed.add_field(
-            name=f"{ICON_INVENTORY} Inventory",
-            value=f"**Collectibles:** {inventory if inventory is not None else 'Unavailable'}",
+            name=f"{ICON_INVENTORY} `Inventory`",
+            value=_report_lines(f"Collectibles: {inventory if inventory is not None else 'Unavailable'}"),
             inline=False,
         )
         embed.add_field(
-            name=f"{ICON_GAMEPASSES} Gamepasses",
-            value="Gamepass totals are not available from Roblox's public user APIs.",
+            name=f"{ICON_GAMEPASSES} `Gamepasses`",
+            value=_report_lines("Gamepass totals are not available from Roblox's public user APIs."),
             inline=False,
         )
         embed.add_field(
-            name=f"{ICON_FAVORITES} Favorites",
-            value=f"**Favorite games:** {favorites if favorites is not None else 'Unavailable'}",
+            name=f"{ICON_FAVORITES} `Favorites`",
+            value=_report_lines(f"Favorite games: {favorites if favorites is not None else 'Unavailable'}"),
             inline=False,
         )
         embed.add_field(
-            name=f"{ICON_BADGES} Badges",
-            value=f"**Recorded badges:** {badge_count if badge_count is not None else 'Unavailable'}",
+            name=f"{ICON_BADGES} `Badges`",
+            value=_report_lines(f"Recorded badges: {badge_count if badge_count is not None else 'Unavailable'}"),
             inline=False,
         )
         embed.add_field(
-            name="Profile Signals",
-            value=(
-                f"Rule-based screening indicator: **{suspicion}**\n"
-                f"{suspicion_reason.capitalize()}.\n"
-                "This is an automated heuristic, not evidence of misconduct."
+            name="`Profile Signals`",
+            value=_report_lines(
+                f"Rule-based screening indicator: {suspicion}",
+                f"{suspicion_reason.capitalize()}.",
+                "This is an automated heuristic, not evidence of misconduct.",
             ),
             inline=False,
         )
