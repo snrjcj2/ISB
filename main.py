@@ -1,5 +1,6 @@
 import asyncio
 import os
+import secrets
 import sqlite3
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Dict, List, Optional
@@ -21,9 +22,6 @@ DB_PATH = os.path.join(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "."), "isb.db
 PUBLIC_COMMANDS = {"add_admin", "add_whitelist"}
 
 GUILD_ID = int(os.environ.get("GUILD_ID", "0") or "0")
-
-FOOTER_TEXT = "Information extracted from ISB database."
-
 
 db = sqlite3.connect(DB_PATH)
 with db:
@@ -85,7 +83,7 @@ bot = ISBBot()
 
 def make_embed(title: str, description: Optional[str] = None, color: int = 0x808080) -> discord.Embed:
     embed = discord.Embed(title=title, description=description, color=color)
-    embed.set_footer(text=FOOTER_TEXT)
+    embed.set_footer(text=f"LOG-{secrets.token_hex(3).upper()}")
     return embed
 
 
